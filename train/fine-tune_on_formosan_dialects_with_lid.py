@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Union
 
+from accelerate import PartialState
 import numpy as np
 import torch
 
@@ -326,16 +327,25 @@ def is_in_length_range(length, labels):
 
 print("DATASET PREPARATION IN PROGRESS...")
 raw_dataset = DatasetDict()
-raw_dataset["train"] = load_all_configs(args.train_datasets, "train")
-raw_dataset["eval"] = load_all_configs(args.eval_datasets, "eval")
 
-raw_dataset = raw_dataset.map(prepare_dataset, num_proc=args.num_proc)
+# torchrun --nproc_per_node=N starts N independent copies of this whole script (one per
+# GPU rank), so without this guard every rank would redundantly re-run the entire dataset
+# load + .map(num_proc=args.num_proc) + .filter() pipeline in parallel - up to
+# N * args.num_proc worker processes all competing for the same CPU/disk at once. Letting
+# only the main process (local rank 0) do the work first means it alone builds the on-disk
+# Arrow cache; every other rank then hits that same cache via datasets' fingerprinting and
+# skips straight to reading the result instead of recomputing it.
+with PartialState().main_process_first():
+    raw_dataset["train"] = load_all_configs(args.train_datasets, "train")
+    raw_dataset["eval"] = load_all_configs(args.eval_datasets, "eval")
 
-raw_dataset = raw_dataset.filter(
-    is_in_length_range,
-    input_columns=["input_length", "labels"],
-    num_proc=args.num_proc,
-)
+    raw_dataset = raw_dataset.map(prepare_dataset, num_proc=args.num_proc)
+
+    raw_dataset = raw_dataset.filter(
+        is_in_length_range,
+        input_columns=["input_length", "labels"],
+        num_proc=args.num_proc,
+    )
 
 ###############################     DATA COLLATOR AND METRIC DEFINITION     ########################
 

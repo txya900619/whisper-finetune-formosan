@@ -2,7 +2,7 @@ import argparse
 import json
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List
 
 from datetime import timedelta
 
@@ -197,6 +197,12 @@ processor = WhisperProcessor.from_pretrained(
 model = WhisperForConditionalGeneration.from_pretrained(
     args.model_name,
     attn_implementation="sdpa",
+    # Without this, from_pretrained loads fp32 weights regardless of the bf16=True
+    # below (that only controls autocast during forward/backward) - for a 1.5B+
+    # parameter model, fp32 weights + fp32 grad + fp32 AdamW momentum/variance is
+    # ~4x the parameter count in GB, which doesn't fit in 24GB of VRAM. Loading the
+    # weights themselves as bf16 roughly halves that static memory footprint.
+    torch_dtype=torch.bfloat16,
 )
 
 if model.config.decoder_start_token_id is None:
@@ -302,35 +308,22 @@ def load_all_configs(dataset_names, split):
     return ds_to_return
 
 
-def prepare_dataset(batch):
-    # load and (possibly) resample audio data to 16kHz
-    audio = batch["audio"]
-
-    # compute log-Mel input features from input audio array
-    batch["input_features"] = processor.feature_extractor(
-        audio["array"], sampling_rate=audio["sampling_rate"]
-    ).input_features[0]
-    # compute input length of audio sample in seconds
-    batch["input_length"] = len(audio["array"]) / audio["sampling_rate"]
-
-    # encode target text to label ids, with the dialect's own language token standing in
-    # for the usual <|lang|> slot: <|startoftranscript|> <|lang_code|> <|transcribe|>
-    # <|notimestamps|> ...text...
-    text_ids = processor.tokenizer(batch["sentence"], add_special_tokens=False).input_ids
-    lang_token_id = LANG_CODE_TO_TOKEN_ID[batch["lang_code"]]
-    batch["labels"] = [lang_token_id, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID] + text_ids
-    return batch
-
-
 max_label_length = model.config.max_target_positions
 min_input_length = 0.0
 max_input_length = 30.0
 
 
-def is_in_length_range(length, labels):
+def is_in_length_range(audio, sentence):
+    # Deliberately cheap: no feature extraction, no full tokenization with special
+    # tokens - just enough to filter out unusable examples. The real log-Mel features
+    # and labels (lang_code token + transcribe + notimestamps + text) are computed per
+    # batch in the data collator below instead of up front over the whole dataset here.
+    input_length = len(audio["array"]) / audio["sampling_rate"]
+    # +3 accounts for the lang_code/transcribe/notimestamps tokens the collator prepends
+    label_length = len(processor.tokenizer.tokenize(sentence)) + 3
     return (
-        min_input_length < length < max_input_length
-        and 0 < len(labels) < max_label_length
+        min_input_length < input_length < max_input_length
+        and 0 < label_length < max_label_length
     )
 
 
@@ -339,20 +332,18 @@ raw_dataset = DatasetDict()
 
 # torchrun --nproc_per_node=N starts N independent copies of this whole script (one per
 # GPU rank), so without this guard every rank would redundantly re-run the entire dataset
-# load + .map(num_proc=args.num_proc) + .filter() pipeline in parallel - up to
-# N * args.num_proc worker processes all competing for the same CPU/disk at once. Letting
-# only the main process (local rank 0) do the work first means it alone builds the on-disk
-# Arrow cache; every other rank then hits that same cache via datasets' fingerprinting and
-# skips straight to reading the result instead of recomputing it.
+# load + .filter() pipeline in parallel - up to N * args.num_proc worker processes all
+# competing for the same CPU/disk at once. Letting only the main process (local rank 0)
+# do the work first means it alone builds the on-disk Arrow cache; every other rank then
+# hits that same cache via datasets' fingerprinting and skips straight to reading the
+# result instead of recomputing it.
 with PartialState(timeout=timedelta(hours=4)).main_process_first():
     raw_dataset["train"] = load_all_configs(args.train_datasets, "train")
     raw_dataset["eval"] = load_all_configs(args.eval_datasets, "eval")
 
-    raw_dataset = raw_dataset.map(prepare_dataset, num_proc=args.num_proc)
-
     raw_dataset = raw_dataset.filter(
         is_in_length_range,
-        input_columns=["input_length", "labels"],
+        input_columns=["audio", "sentence"],
         num_proc=args.num_proc,
     )
 
@@ -364,19 +355,34 @@ class DataCollatorSpeechSeq2SeqWithPadding:
     processor: Any
 
     def __call__(
-        self, features: List[Dict[str, Union[List[int], torch.Tensor]]]
+        self, features: List[Dict[str, Any]]
     ) -> Dict[str, torch.Tensor]:
-        # split inputs and labels since they have to be of different lengths and need different padding methods
-        # first treat the audio inputs by simply returning torch tensors
-        input_features = [
-            {"input_features": feature["input_features"]} for feature in features
-        ]
-        batch = self.processor.feature_extractor.pad(
-            input_features, return_tensors="pt"
+        # Log-Mel features and labels are computed here, per batch, rather than once up
+        # front over the whole dataset (see is_in_length_range above) - this is the part
+        # that actually costs CPU time, and doing it here lets it run inside the
+        # dataloader workers (dataloader_num_workers) overlapped with GPU compute,
+        # instead of as one big serial pass that has to finish before training can start.
+        audios = [feature["audio"] for feature in features]
+        arrays = [audio["array"] for audio in audios]
+        sampling_rate = audios[0]["sampling_rate"]
+        batch = self.processor.feature_extractor(
+            arrays, sampling_rate=sampling_rate, return_tensors="pt"
         )
 
-        # get the tokenized label sequences
-        label_features = [{"input_ids": feature["labels"]} for feature in features]
+        # encode target text to label ids, with the dialect's own language token
+        # standing in for the usual <|lang|> slot: <|startoftranscript|> <|lang_code|>
+        # <|transcribe|> <|notimestamps|> ...text... (<|startoftranscript|> itself is
+        # not included - see the long comment where LANG_CODE_TO_TOKEN_ID is built.)
+        label_features = []
+        for feature in features:
+            text_ids = self.processor.tokenizer(
+                feature["sentence"], add_special_tokens=False
+            ).input_ids
+            lang_token_id = LANG_CODE_TO_TOKEN_ID[feature["lang_code"]]
+            label_features.append(
+                {"input_ids": [lang_token_id, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID] + text_ids}
+            )
+
         # pad the labels to max length
         labels_batch = self.processor.tokenizer.pad(label_features, return_tensors="pt")
 
@@ -384,11 +390,6 @@ class DataCollatorSpeechSeq2SeqWithPadding:
         labels = labels_batch["input_ids"].masked_fill(
             labels_batch.attention_mask.ne(1), -100
         )
-
-        # if bos token is appended in previous tokenization step,
-        # cut bos token here as it's append later anyways
-        if (labels[:, 0] == self.processor.tokenizer.bos_token_id).all().cpu().item():
-            labels = labels[:, 1:]
 
         batch["labels"] = labels
 
@@ -443,6 +444,11 @@ if args.train_strategy == "epoch":
         optim="adamw_torch",
         dataloader_num_workers=16,
         max_grad_norm=1.0,
+        # The dataset still carries raw "audio"/"sentence"/"lang_code" columns (the data
+        # collator needs them to compute features/labels per batch) - none of those are
+        # WhisperForConditionalGeneration.forward() arguments, so the default
+        # remove_unused_columns=True would strip them before the collator ever sees them.
+        remove_unused_columns=False,
     )
 
 elif args.train_strategy == "steps":
@@ -470,6 +476,8 @@ elif args.train_strategy == "steps":
         greater_is_better=False,
         optim="adamw_torch",
         dataloader_num_workers=16,
+        # See the matching comment in the "epoch" branch above.
+        remove_unused_columns=False,
     )
 
 trainer = Seq2SeqTrainer(

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-WANDB_PROJECT="whisper-finetune-indigenous" torchrun --nproc_per_node=4 train/fine-tune_on_formosan_dialects.py \
+WANDB_PROJECT="whisper-finetune-indigenous" uv run torchrun --nproc_per_node=4 train/fine-tune_on_formosan_dialects.py \
 --model_name openai/whisper-large-v2 \
 --language id \
 --train_datasets formospeech/ntu_formosan_corpus formospeech/ilrdf_dicts formospeech/klokah formospeech/ithuan_formosan \

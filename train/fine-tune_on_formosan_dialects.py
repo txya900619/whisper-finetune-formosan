@@ -5,6 +5,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Union
 
 import torch
+
+# datasets.Dataset.map(num_proc>1) forks worker processes; if torch has already
+# spun up its OpenMP thread pool beforehand (e.g. from a prior tensor op), those
+# forked workers can deadlock at 0% forever. Capping to 1 thread before anything
+# else runs avoids that - this only affects CPU-side ops, not the GPU training loop.
+torch.set_num_threads(1)
 from datasets import (
     Audio,
     DatasetDict,
@@ -313,7 +319,7 @@ def prepare_dataset(batch):
     return batch
 
 
-max_label_length = model.config.max_length
+max_label_length = model.config.max_target_positions
 min_input_length = 0.0
 max_input_length = 30.0
 
@@ -407,7 +413,7 @@ if args.train_strategy == "epoch":
         per_device_train_batch_size=args.train_batchsize,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
-        warmup_ratio=args.warmup_ratio,
+        warmup_steps=args.warmup_ratio,
         gradient_checkpointing=gradient_checkpointing,
         bf16=True,
         eval_strategy="epoch",
@@ -433,7 +439,7 @@ elif args.train_strategy == "steps":
         per_device_train_batch_size=args.train_batchsize,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
-        warmup_ratio=args.warmup_ratio,
+        warmup_steps=args.warmup_ratio,
         gradient_checkpointing=gradient_checkpointing,
         bf16=True,
         eval_strategy="steps",

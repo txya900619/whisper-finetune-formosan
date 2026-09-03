@@ -17,6 +17,7 @@ dependencies = [
     "numpy",
     "soundfile",
     "librosa",
+    "torchcodec",
     "tqdm",
     "wandb",
     "huggingface_hub[hf_xet]",

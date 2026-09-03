@@ -2,6 +2,8 @@ import argparse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Union
 
+from datetime import timedelta
+
 from accelerate import PartialState
 import torch
 
@@ -301,7 +303,7 @@ raw_dataset = DatasetDict()
 # only the main process (local rank 0) do the work first means it alone builds the on-disk
 # Arrow cache; every other rank then hits that same cache via datasets' fingerprinting and
 # skips straight to reading the result instead of recomputing it.
-with PartialState().main_process_first():
+with PartialState(timeout=timedelta(hours=4)).main_process_first():
     raw_dataset["train"] = load_all_datasets("train")
     raw_dataset["eval"] = load_all_datasets("eval")
 

@@ -12,9 +12,9 @@ from transformers import (
     WhisperProcessor,
     WhisperTokenizer,
 )
-from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 import evaluate
+from whisper_finetune_formosan.text_normalizer import normalize_formosan_text
 
 #######################     ARGUMENT PARSING        #########################
 
@@ -141,8 +141,6 @@ freeze_encoder = False
 
 do_normalize_eval = True
 do_lower_case = False
-do_remove_punctuation = False
-normalizer = BasicTextNormalizer()
 
 
 #############################       MODEL LOADING       #####################################
@@ -208,8 +206,6 @@ def prepare_dataset(batch):
     transcription = batch["sentence"]
     if do_lower_case:
         transcription = transcription.lower()
-    if do_remove_punctuation:
-        transcription = normalizer(transcription).strip()
 
     # encode target text to label ids
     batch["labels"] = processor.tokenizer(transcription).input_ids
@@ -300,8 +296,8 @@ def compute_metrics(pred):
     label_str = processor.tokenizer.batch_decode(label_ids, skip_special_tokens=True)
 
     if do_normalize_eval:
-        pred_str = [normalizer(pred) for pred in pred_str]
-        label_str = [normalizer(label) for label in label_str]
+        pred_str = [normalize_formosan_text(pred) for pred in pred_str]
+        label_str = [normalize_formosan_text(label) for label in label_str]
 
     wer = 100 * metric.compute(predictions=pred_str, references=label_str)
     return {"wer": wer}
@@ -331,7 +327,6 @@ if args.train_strategy == "epoch":
         metric_for_best_model="wer",
         greater_is_better=False,
         optim="adamw_bnb_8bit",
-        resume_from_checkpoint=args.resume_from_ckpt,
     )
 
 elif args.train_strategy == "steps":
@@ -358,7 +353,6 @@ elif args.train_strategy == "steps":
         metric_for_best_model="wer",
         greater_is_better=False,
         optim="adamw_bnb_8bit",
-        resume_from_checkpoint=args.resume_from_ckpt,
     )
 
 trainer = Seq2SeqTrainer(
@@ -368,11 +362,11 @@ trainer = Seq2SeqTrainer(
     eval_dataset=raw_dataset["eval"],
     data_collator=data_collator,
     compute_metrics=compute_metrics,
-    tokenizer=processor.feature_extractor,
+    processing_class=processor.feature_extractor,
 )
 
 processor.save_pretrained(training_args.output_dir)
 
 print("TRAINING IN PROGRESS...")
-trainer.train()
+trainer.train(resume_from_checkpoint=args.resume_from_ckpt)
 print("DONE TRAINING")

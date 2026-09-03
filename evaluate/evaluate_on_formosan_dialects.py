@@ -5,26 +5,12 @@ from pathlib import Path
 import torch
 from datasets import Audio, load_dataset
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
-from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 import evaluate
-
-EVAL_CONFIG_TO_LANGUAGE = {
-    "阿美": "ami",
-    "賽德克": "sdq",
-    "太魯閣": "trv",
-    "排灣": "pwn",
-}
+from whisper_finetune_formosan.text_normalizer import normalize_formosan_text as whisper_norm
 
 wer_metric = evaluate.load("wer")
 cer_metric = evaluate.load("cer")
-
-
-def is_target_text_in_range(ref):
-    if ref.strip() == "ignore time segment in scoring":
-        return False
-    else:
-        return ref.strip() != ""
 
 
 def get_text(sample):
@@ -32,16 +18,10 @@ def get_text(sample):
         return sample["text"]
     elif "sentence" in sample:
         return sample["sentence"]
-    elif "normalized_text" in sample:
-        return sample["normalized_text"]
-    elif "transcript" in sample:
-        return sample["transcript"]
-    elif "transcription" in sample:
-        return sample["transcription"]
     else:
         raise ValueError(
-            "Expected transcript column of either 'text', 'sentence', 'normalized_text' or 'transcript'. Got sample of "
-            ".join{sample.keys()}. Ensure a text column name is present in the dataset."
+            "Expected transcript column of either 'text' or 'sentence'. Got sample of "
+            f"{list(sample.keys())}. Ensure a text column name is present in the dataset."
         )
 
 
@@ -50,19 +30,10 @@ def get_text_column_names(column_names):
         return "text"
     elif "sentence" in column_names:
         return "sentence"
-    elif "normalized_text" in column_names:
-        return "normalized_text"
-    elif "transcript" in column_names:
-        return "transcript"
-    elif "transcription" in column_names:
-        return "transcription"
-
-
-whisper_norm = BasicTextNormalizer()
 
 
 def normalise(batch):
-    batch["norm_text"] = get_text(batch).replace(", ", " ")
+    batch["norm_text"] = whisper_norm(get_text(batch))
     return batch
 
 
@@ -94,15 +65,34 @@ def main(args):
         split=args.split,
     )
 
+    # The dialect being evaluated comes from whatever lang_code this config's rows
+    # actually carry (falls back to --config if the dataset has no lang_code column).
+    # forced_decoder_ids forces the model to use that dialect's own added language token
+    # (e.g. <|ami-x-frng|>) instead of letting it guess - see
+    # train/fine-tune_on_formosan_dialects.py for how that token was added.
+    dialect = dataset["lang_code"][0] if "lang_code" in dataset.column_names else args.config
+    lang_token = f"<|{dialect}|>"
+    lang_token_id = processor.tokenizer.convert_tokens_to_ids(lang_token)
+    if lang_token_id == processor.tokenizer.unk_token_id:
+        raise ValueError(
+            f"'{lang_token}' is not a token in this checkpoint's tokenizer. Make sure "
+            "--hf_model/--ckpt_dir points at a checkpoint fine-tuned with "
+            "train/fine-tune_on_formosan_dialects.py (which adds one such token per "
+            "dialect), and that --dataset/--config identify a dialect it was trained on."
+        )
+    _, _, transcribe_token_id, notimestamps_token_id = processor.tokenizer.prefix_tokens
+    # transformers flags forced_decoder_ids as deprecated in favor of generate(language=,
+    # task=), but those only accept Whisper's own ~99 built-in language codes - there's no
+    # alternative for a dialect token we added ourselves, so this is unavoidable here.
+    forced_decoder_ids = [
+        (1, lang_token_id),
+        (2, transcribe_token_id),
+        (3, notimestamps_token_id),
+    ]
+
     text_column_name = get_text_column_names(dataset.column_names)
-    dataset = dataset.map(
-        lambda x: {text_column_name: x[text_column_name].replace(" ,", ",")}, num_proc=8
-    )
     dataset = dataset.cast_column("audio", Audio(sampling_rate=16000))
     dataset = dataset.map(normalise, num_proc=2)
-    # dataset = dataset.filter(
-    #     is_target_text_in_range, input_columns=[text_column_name], num_proc=2
-    # )
 
     predictions = []
     references = []
@@ -123,17 +113,12 @@ def main(args):
         with torch.no_grad():
             predicted_ids = model.generate(
                 input_features.to("cuda", dtype=torch.bfloat16),
-                prompt_ids=processor.get_prompt_ids(
-                    EVAL_CONFIG_TO_LANGUAGE[args.config],
-                    return_tensors="pt",
-                ).cuda(),
-                language=args.language,
-                task="transcribe",
+                forced_decoder_ids=forced_decoder_ids,
             )
         transcriptions = processor.batch_decode(predicted_ids, skip_special_tokens=True)
         predictions.extend(transcriptions)
         norm_predictions.extend(
-            [transcription.replace(", ", " ") for transcription in transcriptions]
+            [whisper_norm(transcription) for transcription in transcriptions]
         )
         return {}
 
@@ -152,7 +137,8 @@ def main(args):
     )
     norm_cer = round(100 * norm_cer, 2)
 
-    print("\nWER : ", wer)
+    print("\nDIALECT: ", dialect)
+    print("WER : ", wer)
     print("CER : ", cer)
     print("\nNORMALIZED WER : ", norm_wer)
     print("NORMALIZED CER : ", norm_cer)
@@ -165,6 +151,7 @@ def main(args):
     else:
         op_file = op_file + "_" + args.ckpt_dir.split("/")[-1].replace("/", "_")
     result_file = open(op_file, "w")
+    result_file.write("DIALECT: " + dialect + "\n")
     result_file.write("\nWER: " + str(wer) + "\n")
     result_file.write("CER: " + str(cer) + "\n")
     result_file.write("\nNORMALIZED WER: " + str(norm_wer) + "\n")
@@ -183,7 +170,12 @@ def main(args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Evaluate a checkpoint fine-tuned with "
+        "train/fine-tune_on_formosan_dialects.py on one dialect config of a Formosan "
+        "dataset. The model is forced (via forced_decoder_ids) to use that dialect's own "
+        "added language token, e.g. <|ami-x-frng|>, instead of guessing it."
+    )
 
     parser.add_argument(
         "--is_public_repo",
@@ -217,29 +209,32 @@ if __name__ == "__main__":
         "--language",
         type=str,
         required=False,
-        default="hi",
-        help="Two letter language code for the transcription language, e.g. use 'hi' for Hindi. This helps initialize the tokenizer.",
+        default="id",
+        help="Placeholder Whisper language used only to build a valid prefix-token "
+        "template (to read off the <|transcribe|>/<|notimestamps|> token ids). Does not "
+        "identify the dialect being evaluated - that comes from --dataset/--config's own "
+        "lang_code.",
     )
     parser.add_argument(
         "--dataset",
         type=str,
         required=False,
-        default="mozilla-foundation/common_voice_11_0",
-        help="Dataset from huggingface to evaluate the model on. Example: mozilla-foundation/common_voice_11_0",
+        default="formospeech/klokah",
+        help="Dataset from huggingface to evaluate the model on.",
     )
     parser.add_argument(
         "--config",
         type=str,
         required=False,
-        default="hi",
-        help="Config of the dataset. Eg. 'hi' for the Hindi split of Common Voice",
+        default="ami-x-frng",
+        help="Config (dialect) of the dataset, e.g. 'ami-x-frng'.",
     )
     parser.add_argument(
         "--split",
         type=str,
         required=False,
-        default="test",
-        help="Split of the dataset. Eg. 'test'",
+        default="eval",
+        help="Split of the dataset. Eg. 'eval'",
     )
     parser.add_argument(
         "--device",

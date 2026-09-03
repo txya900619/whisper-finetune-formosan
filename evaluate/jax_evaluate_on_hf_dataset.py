@@ -4,8 +4,9 @@ import evaluate
 from tqdm import tqdm
 import jax.numpy as jnp
 from datasets import load_dataset, Audio
-from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 from whisper_jax import FlaxWhisperForConditionalGeneration, FlaxWhisperPipline
+
+from whisper_finetune_formosan.text_normalizer import normalize_formosan_text as whisper_norm
 
 wer_metric = evaluate.load("wer")
 cer_metric = evaluate.load("cer")
@@ -48,7 +49,6 @@ def get_text_column_names(column_names):
         return "transcription"
 
 
-whisper_norm = BasicTextNormalizer()
 def normalise(batch):
     batch["norm_text"] = whisper_norm(get_text(batch))
     return batch

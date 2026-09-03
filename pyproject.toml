@@ -1,0 +1,31 @@
+[project]
+name = "whisper-finetune-formosan"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "txya900619", email = "wayne900619@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "transformers>=5.16.1",
+    "torch",
+    "datasets",
+    "accelerate",
+    "evaluate",
+    "jiwer",
+    "numpy",
+    "soundfile",
+    "librosa",
+    "tqdm",
+    "wandb",
+    "huggingface_hub[hf_xet]",
+]
+
+# whisper-jax (jax_evaluate_on_hf_dataset.py / jax_evaluate_on_custom_dataset.py) needs
+# jax[cuda]/whisper-jax installed manually per the CUDA-version-specific steps in
+# README.md - not declared here since a generic install would be wrong for most setups.
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"

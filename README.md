@@ -123,7 +123,6 @@ torchrun --nproc_per_node=${ngpu} train/fine-tune_on_hf_dataset.py \
 --train_batchsize 16 \
 --eval_batchsize 8 \
 --num_steps 10000 \
---resume_from_ckpt None \
 --output_dir op_dir_steps \
 --train_datasets mozilla-foundation/common_voice_11_0 mozilla-foundation/common_voice_11_0 \
 --train_dataset_configs hi hi \
@@ -162,7 +161,6 @@ torchrun --nproc_per_node=${ngpu} train/fine-tune_on_custom_dataset.py \
 --train_batchsize 16 \
 --eval_batchsize 8 \
 --num_epochs 20 \
---resume_from_ckpt None \
 --output_dir op_dir_epoch \
 --train_datasets output_data_directory/train_dataset_1 output_data_directory/train_dataset_2 \
 --eval_datasets output_data_directory/eval_dataset_1 output_data_directory/eval_dataset_2 output_data_directory/eval_dataset_3

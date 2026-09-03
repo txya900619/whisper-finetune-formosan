@@ -1,47 +1,57 @@
 import argparse
+import json
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Union
 
-import numpy as np
 import torch
-from datasets import Audio, DatasetDict, concatenate_datasets, load_dataset
+from datasets import (
+    Audio,
+    DatasetDict,
+    concatenate_datasets,
+    get_dataset_config_names,
+    load_dataset,
+)
 from transformers import (
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
     WhisperFeatureExtractor,
     WhisperForConditionalGeneration,
     WhisperProcessor,
-    WhisperTokenizer,
 )
-from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 import evaluate
-
-EVAL_CONFIG_TO_LANGUAGE = {
-    "阿美": "ami",
-    "賽德克": "sdq",
-    "太魯閣": "trv",
-    "排灣": "pwn",
-}
+from whisper_finetune_formosan.lang_codes import FORMOSAN_LANG_CODES, SORTED_LANG_CODES
 
 #######################     ARGUMENT PARSING        #########################
 
 parser = argparse.ArgumentParser(
-    description="Fine-tuning script for Whisper Models of various sizes."
+    description="Fine-tuning script for Whisper models on the Formosan indigenous "
+    "language/dialect datasets (formospeech/ntu_formosan_corpus, formospeech/ilrdf_dicts, "
+    "formospeech/klokah, formospeech/ithuan_formosan). Every config of every dataset is "
+    "loaded automatically. A real Whisper-style language token (e.g. `<|ami-x-frng|>`) is "
+    "added to the tokenizer for each of the 42 dialects, replacing the usual `<|lang|>` "
+    "slot in the decoder sequence - the same mechanism Whisper itself uses for its "
+    "original 99 languages, just extended to ones it was never trained on."
 )
 parser.add_argument(
     "--model_name",
     type=str,
     required=False,
-    default="openai/whisper-small",
-    help="Huggingface model name to fine-tune. Eg: openai/whisper-small",
+    default="openai/whisper-large-v3",
+    help="Huggingface model name to fine-tune. Eg: openai/whisper-large-v3",
 )
 parser.add_argument(
     "--language",
     type=str,
     required=False,
-    default="Hindi",
-    help="Language the model is being adapted to in Camel case.",
+    default="id",
+    help="Placeholder Whisper language used only to build a valid prefix-token template "
+    "(to read off the <|startoftranscript|>/<|transcribe|>/<|notimestamps|> token ids - "
+    "any valid Whisper language works here, it doesn't have to be related to Formosan "
+    "languages). The <|lang|> slot itself is discarded and replaced per-example with the "
+    "dialect's own added language token, so this does not identify the dialect being "
+    "transcribed.",
 )
 parser.add_argument(
     "--sampling_rate",
@@ -54,32 +64,25 @@ parser.add_argument(
     "--num_proc",
     type=int,
     required=False,
-    default=2,
+    default=8,
     help="Number of parallel jobs to run. Helps parallelize the dataset prep stage.",
 )
 parser.add_argument(
     "--train_strategy",
     type=str,
     required=False,
-    default="steps",
+    default="epoch",
     help="Training strategy. Choose between steps and epoch.",
 )
 parser.add_argument(
     "--learning_rate",
     type=float,
     required=False,
-    default=1.75e-5,
+    default=7.5e-5,
     help="Learning rate for the fine-tuning process.",
 )
 parser.add_argument(
-    "--warmup_steps",
-    type=int,
-    required=False,
-    default=0,
-    help="Number of warmup steps.",
-)
-parser.add_argument(
-    "--warmup_ratio", type=float, required=False, default=0.0, help="Warmup ratio."
+    "--warmup_ratio", type=float, required=False, default=0.1, help="Warmup ratio."
 )
 parser.add_argument(
     "--train_batchsize",
@@ -99,7 +102,7 @@ parser.add_argument(
     "--num_epochs",
     type=int,
     required=False,
-    default=20,
+    default=4,
     help="Number of epochs to train for.",
 )
 parser.add_argument(
@@ -127,65 +130,32 @@ parser.add_argument(
     "--train_datasets",
     type=str,
     nargs="+",
-    required=True,
-    default=[],
-    help="List of datasets to be used for training.",
-)
-parser.add_argument(
-    "--train_dataset_configs",
-    type=str,
-    nargs="+",
-    required=True,
-    default=[],
-    help="List of training dataset configs. Eg. 'hi' for the Hindi part of Common Voice",
-)
-parser.add_argument(
-    "--train_dataset_splits",
-    type=str,
-    nargs="+",
-    required=True,
-    default=[],
-    help="List of training dataset splits. Eg. 'train' for the train split of Common Voice",
-)
-parser.add_argument(
-    "--train_dataset_text_columns",
-    type=str,
-    nargs="+",
-    required=True,
-    default=[],
-    help="Text column name of each training dataset. Eg. 'sentence' for Common Voice",
+    required=False,
+    default=[
+        "formospeech/ntu_formosan_corpus",
+        "formospeech/ilrdf_dicts",
+        "formospeech/klokah",
+        "formospeech/ithuan_formosan",
+    ],
+    help="HF dataset repos to train on. Every config (dialect) of every dataset's "
+    "'train' split is loaded and concatenated.",
 )
 parser.add_argument(
     "--eval_datasets",
     type=str,
     nargs="+",
-    required=True,
-    default=[],
-    help="List of datasets to be used for evaluation.",
+    required=False,
+    default=["formospeech/klokah", "formospeech/ithuan_formosan"],
+    help="HF dataset repos to evaluate on. Every config (dialect) of every dataset's "
+    "'eval' split is loaded and concatenated. (ntu_formosan_corpus and ilrdf_dicts only "
+    "ship a 'train' split, so they are not valid choices here.)",
 )
 parser.add_argument(
-    "--eval_dataset_configs",
-    type=str,
-    nargs="+",
-    required=True,
-    default=[],
-    help="List of evaluation dataset configs. Eg. 'hi_in' for the Hindi part of Google Fleurs",
-)
-parser.add_argument(
-    "--eval_dataset_splits",
-    type=str,
-    nargs="+",
-    required=True,
-    default=[],
-    help="List of evaluation dataset splits. Eg. 'test' for the test split of Common Voice",
-)
-parser.add_argument(
-    "--eval_dataset_text_columns",
-    type=str,
-    nargs="+",
-    required=True,
-    default=[],
-    help="Text column name of each evaluation dataset. Eg. 'transcription' for Google Fleurs",
+    "--gradient_accumulation_steps",
+    type=int,
+    required=False,
+    default=1,
+    help="Number of gradient accumulation steps.",
 )
 
 args = parser.parse_args()
@@ -198,63 +168,27 @@ if len(args.train_datasets) == 0:
 if len(args.eval_datasets) == 0:
     raise ValueError("No evaluation dataset has been passed")
 
-if len(args.train_datasets) != len(args.train_dataset_configs):
-    raise ValueError(
-        f"Ensure that the number of entries in the list of train_datasets equals the number of entries in the list of train_dataset_configs. Received {len(args.train_datasets)} entries for train_datasets and {len(args.train_dataset_configs)} for train_dataset_configs."
-    )
-if len(args.eval_datasets) != len(args.eval_dataset_configs):
-    raise ValueError(
-        f"Ensure that the number of entries in the list of eval_datasets equals the number of entries in the list of eval_dataset_configs. Received {len(args.eval_datasets)} entries for eval_datasets and {len(args.eval_dataset_configs)} for eval_dataset_configs."
-    )
-
-if len(args.train_datasets) != len(args.train_dataset_splits):
-    raise ValueError(
-        f"Ensure that the number of entries in the list of train_datasets equals the number of entries in the list of train_dataset_splits. Received {len(args.train_datasets)} entries for train_datasets and {len(args.train_dataset_splits)} for train_dataset_splits."
-    )
-if len(args.eval_datasets) != len(args.eval_dataset_splits):
-    raise ValueError(
-        f"Ensure that the number of entries in the list of eval_datasets equals the number of entries in the list of eval_dataset_splits. Received {len(args.eval_datasets)} entries for eval_datasets and {len(args.eval_dataset_splits)} for eval_dataset_splits."
-    )
-
-if len(args.train_datasets) != len(args.train_dataset_text_columns):
-    raise ValueError(
-        f"Ensure that the number of entries in the list of train_datasets equals the number of entries in the list of train_dataset_text_columns. Received {len(args.train_datasets)} entries for train_datasets and {len(args.train_dataset_text_columns)} for train_dataset_text_columns."
-    )
-if len(args.eval_datasets) != len(args.eval_dataset_text_columns):
-    raise ValueError(
-        f"Ensure that the number of entries in the list of eval_datasets equals the number of entries in the list of eval_dataset_text_columns. Received {len(args.eval_datasets)} entries for eval_datasets and {len(args.eval_dataset_text_columns)} for eval_dataset_text_columns."
-    )
-
 print("\n\n+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n\n")
 print("ARGUMENTS OF INTEREST:")
 print(vars(args))
 print("\n\n+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++\n\n")
 
-gradient_checkpointing = True
+gradient_checkpointing = False
 freeze_feature_encoder = False
 freeze_encoder = False
-
-do_normalize_eval = False
-do_lower_case = False
-do_remove_punctuation = False
-normalizer = BasicTextNormalizer()
 
 
 #############################       MODEL LOADING       #####################################
 
 feature_extractor = WhisperFeatureExtractor.from_pretrained(args.model_name)
-tokenizer = WhisperTokenizer.from_pretrained(
-    args.model_name, language=args.language, task="transcribe"
-)
 processor = WhisperProcessor.from_pretrained(
     args.model_name, language=args.language, task="transcribe"
 )
 
 model = WhisperForConditionalGeneration.from_pretrained(
     args.model_name,
-    torch_dtype=torch.bfloat16,
+    attn_implementation="sdpa",
 )
-
 
 if model.config.decoder_start_token_id is None:
     raise ValueError(
@@ -275,43 +209,82 @@ model.config.suppress_tokens = []
 if gradient_checkpointing:
     model.config.use_cache = False
 
+# Add one real Whisper-style language token per Formosan dialect (e.g. <|ami-x-frng|>),
+# the same mechanism Whisper itself uses for its 99 original languages. TRANSCRIBE/
+# NOTIMESTAMPS_TOKEN_ID come from the placeholder --language's prefix_tokens template -
+# they're the same for every language, only the <|lang|> slot (prefix_tokens[1]) varies,
+# and that slot gets replaced per-example below with the dialect's own token instead.
+# prefix_tokens[0] (<|startoftranscript|>, i.e. decoder_start_token_id) is deliberately
+# NOT included in the labels built below: the model's forward pass already prepends
+# decoder_start_token_id on its own when it builds decoder_input_ids from labels, so
+# repeating it as the first label would just waste a token position on predicting a
+# constant. (The data collator has an "if labels start with bos_token_id, strip it" guard
+# for exactly this situation, but Whisper's tokenizer.bos_token_id is <|endoftext|>, not
+# <|startoftranscript|>, so that guard never actually fires - simplest to just not add it.)
+_, PLACEHOLDER_LANG_TOKEN_ID, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID = (
+    processor.tokenizer.prefix_tokens
+)
+placeholder_lang_embedding = (
+    model.get_input_embeddings().weight.data[PLACEHOLDER_LANG_TOKEN_ID].clone()
+)
+
+processor.tokenizer.add_special_tokens(
+    {"additional_special_tokens": [f"<|{code}|>" for code in SORTED_LANG_CODES]}
+)
+model.resize_token_embeddings(len(processor.tokenizer))
+LANG_CODE_TO_TOKEN_ID = {
+    code: processor.tokenizer.convert_tokens_to_ids(f"<|{code}|>")
+    for code in SORTED_LANG_CODES
+}
+
+# resize_token_embeddings() initializes new rows from a statistical fit (mean/covariance)
+# of the existing embedding table by default - a reasonable generic default, but blind to
+# any actual phonetic/typological information. Per Whisper maintainer guidance
+# (https://github.com/openai/whisper/discussions/13), fine-tuning on a new language
+# transfers better when starting from a linguistically related *existing* language token
+# than from scratch - --language defaults to "id" (Indonesian), an Austronesian language
+# like the Formosan ones, so its pretrained embedding is a more informed starting point
+# for all 42 new dialect tokens than the statistical default. Whisper ties the input and
+# output (LM head) embeddings, so writing the input embedding table is sufficient - no
+# separate write to get_output_embeddings() is needed.
+assert model.config.tie_word_embeddings
+with torch.no_grad():
+    for token_id in LANG_CODE_TO_TOKEN_ID.values():
+        model.get_input_embeddings().weight.data[token_id] = placeholder_lang_embedding
+
 
 ############################        DATASET LOADING AND PREP        ##########################
 
 
-def load_all_datasets(split):
+def load_all_configs(dataset_names, split):
     combined_dataset = []
-    if split == "train":
-        for i, ds in enumerate(args.train_datasets):
-            dataset = load_dataset(
-                ds, args.train_dataset_configs[i], split=args.train_dataset_splits[i]
-            )
+    for ds in dataset_names:
+        for config_name in get_dataset_config_names(ds):
+            if config_name not in FORMOSAN_LANG_CODES:
+                print(
+                    f"WARNING: {ds} config '{config_name}' is not a known Formosan "
+                    "lang_code - loading it anyway, but double check its naming."
+                )
+            try:
+                dataset = load_dataset(ds, config_name, split=split)
+            except ValueError:
+                # Not every dataset ships every split (e.g. ntu_formosan_corpus and
+                # ilrdf_dicts only have a 'train' split, no 'eval').
+                print(f"{ds} config '{config_name}' has no '{split}' split, skipping.")
+                continue
+
+            none_audio_dataset = dataset.filter(lambda x: x["audio"] is None)
+            if len(none_audio_dataset) > 0:
+                print(
+                    f"{ds} config '{config_name}' split '{split}' has "
+                    f"{len(none_audio_dataset)} samples with no audio, dropping them."
+                )
+                dataset = dataset.filter(lambda x: x["audio"] is not None)
+
             dataset = dataset.cast_column("audio", Audio(args.sampling_rate))
-            if args.train_dataset_text_columns[i] != "sentence":
-                dataset = dataset.rename_column(
-                    args.train_dataset_text_columns[i], "sentence"
-                )
+            dataset = dataset.rename_column("text", "sentence")
             dataset = dataset.remove_columns(
-                set(dataset.features.keys()) - set(["audio", "sentence", "language"])
-            )
-            combined_dataset.append(dataset)
-    elif split == "eval":
-        for i, ds in enumerate(args.eval_datasets):
-            dataset = load_dataset(
-                ds, args.eval_dataset_configs[i], split=args.eval_dataset_splits[i]
-            )
-            dataset = dataset.cast_column("audio", Audio(args.sampling_rate))
-            if args.eval_dataset_text_columns[i] != "sentence":
-                dataset = dataset.rename_column(
-                    args.eval_dataset_text_columns[i], "sentence"
-                )
-            if "language" not in dataset.column_names:
-                language = EVAL_CONFIG_TO_LANGUAGE[args.eval_dataset_configs[i]]
-                dataset = dataset.map(
-                    lambda x: {"language": language}, num_proc=args.num_proc
-                )
-            dataset = dataset.remove_columns(
-                set(dataset.features.keys()) - set(["audio", "sentence", "language"])
+                set(dataset.features.keys()) - {"audio", "sentence", "lang_code"}
             )
             combined_dataset.append(dataset)
 
@@ -331,19 +304,12 @@ def prepare_dataset(batch):
     # compute input length of audio sample in seconds
     batch["input_length"] = len(audio["array"]) / audio["sampling_rate"]
 
-    # optional pre-processing steps
-    transcription = batch["sentence"]
-    if do_lower_case:
-        transcription = transcription.lower()
-    if do_remove_punctuation:
-        transcription = normalizer(transcription).strip()
-
-    # encode target text to label ids
-    batch["labels"] = processor.tokenizer(transcription).input_ids
-
-    if batch["language"] is not None:
-        prompt = processor.get_prompt_ids(batch["language"])
-        batch["labels"] = np.concat((prompt, batch["labels"]))
+    # encode target text to label ids, with the dialect's own language token standing in
+    # for the usual <|lang|> slot: <|startoftranscript|> <|lang_code|> <|transcribe|>
+    # <|notimestamps|> ...text...
+    text_ids = processor.tokenizer(batch["sentence"], add_special_tokens=False).input_ids
+    lang_token_id = LANG_CODE_TO_TOKEN_ID[batch["lang_code"]]
+    batch["labels"] = [lang_token_id, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID] + text_ids
     return batch
 
 
@@ -361,12 +327,9 @@ def is_in_length_range(length, labels):
 
 print("DATASET PREPARATION IN PROGRESS...")
 raw_dataset = DatasetDict()
-raw_dataset["train"] = load_all_datasets("train")
-raw_dataset["eval"] = load_all_datasets("eval")
+raw_dataset["train"] = load_all_configs(args.train_datasets, "train")
+raw_dataset["eval"] = load_all_configs(args.eval_datasets, "eval")
 
-raw_dataset = raw_dataset.map(
-    lambda x: {"sentence": x["sentence"].replace(" ,", ",")}, num_proc=args.num_proc
-)
 raw_dataset = raw_dataset.map(prepare_dataset, num_proc=args.num_proc)
 
 raw_dataset = raw_dataset.filter(
@@ -392,7 +355,7 @@ class DataCollatorSpeechSeq2SeqWithPadding:
         ]
         batch = self.processor.feature_extractor.pad(
             input_features, return_tensors="pt"
-        ).to(dtype=torch.bfloat16)
+        )
 
         # get the tokenized label sequences
         label_features = [{"input_ids": feature["labels"]} for feature in features]
@@ -432,10 +395,6 @@ def compute_metrics(pred):
     pred_str = processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)
     label_str = processor.tokenizer.batch_decode(label_ids, skip_special_tokens=True)
 
-    if do_normalize_eval:
-        pred_str = [normalizer(pred).replace(",", "") for pred in pred_str]
-        label_str = [normalizer(label).replace(",", "") for label in label_str]
-
     wer = 100 * metric.compute(predictions=pred_str, references=label_str)
     return {"wer": wer}
 
@@ -446,58 +405,53 @@ if args.train_strategy == "epoch":
     training_args = Seq2SeqTrainingArguments(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.train_batchsize,
-        gradient_accumulation_steps=1,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
-        # warmup_steps=args.warmup_steps,
-        # warmup_ratio=args.warmup_ratio,
+        warmup_ratio=args.warmup_ratio,
         gradient_checkpointing=gradient_checkpointing,
         bf16=True,
-        evaluation_strategy="epoch",
+        eval_strategy="epoch",
         save_strategy="epoch",
         num_train_epochs=args.num_epochs,
         save_total_limit=10,
         per_device_eval_batch_size=args.eval_batchsize,
         predict_with_generate=True,
         generation_max_length=225,
-        logging_steps=30,
+        logging_steps=500,
         report_to=["wandb"],
         load_best_model_at_end=True,
         metric_for_best_model="wer",
         greater_is_better=False,
-        optim="schedule_free_adamw",
-        lr_scheduler_type="constant",
-        # optim="adamw_torch",
-        resume_from_checkpoint=args.resume_from_ckpt,
-        bf16_full_eval=True,
-        max_grad_norm=0.5,
+        optim="adamw_torch",
+        dataloader_num_workers=16,
+        max_grad_norm=1.0,
     )
 
 elif args.train_strategy == "steps":
     training_args = Seq2SeqTrainingArguments(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.train_batchsize,
-        gradient_accumulation_steps=1,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
-        # warmup_steps=args.warmup_steps,
-        # warmup_ratio=args.warmup_ratio,
+        warmup_ratio=args.warmup_ratio,
         gradient_checkpointing=gradient_checkpointing,
-        fp16=True,
-        evaluation_strategy="steps",
-        eval_steps=1000,
+        bf16=True,
+        eval_strategy="steps",
+        eval_steps=800,
         save_strategy="steps",
-        save_steps=1000,
+        save_steps=800,
         max_steps=args.num_steps,
         save_total_limit=10,
         per_device_eval_batch_size=args.eval_batchsize,
         predict_with_generate=True,
         generation_max_length=225,
         logging_steps=500,
-        report_to=["tensorboard"],
+        report_to=["wandb"],
         load_best_model_at_end=True,
         metric_for_best_model="wer",
         greater_is_better=False,
-        optim="schedule_free_adamw",
-        resume_from_checkpoint=args.resume_from_ckpt,
+        optim="adamw_torch",
+        dataloader_num_workers=16,
     )
 
 trainer = Seq2SeqTrainer(
@@ -507,11 +461,15 @@ trainer = Seq2SeqTrainer(
     eval_dataset=raw_dataset["eval"],
     data_collator=data_collator,
     compute_metrics=compute_metrics,
-    tokenizer=processor.feature_extractor,
+    processing_class=processor.feature_extractor,
 )
 
 processor.save_pretrained(training_args.output_dir)
+with open(
+    os.path.join(training_args.output_dir, "lang_code_to_token_id.json"), "w"
+) as f:
+    json.dump(LANG_CODE_TO_TOKEN_ID, f, ensure_ascii=False, indent=2)
 
 print("TRAINING IN PROGRESS...")
-trainer.train()
+trainer.train(resume_from_checkpoint=args.resume_from_ckpt)
 print("DONE TRAINING")

@@ -18,7 +18,6 @@ from transformers import (
     WhisperProcessor,
     WhisperTokenizer,
 )
-from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 import evaluate
 
@@ -166,10 +165,7 @@ gradient_checkpointing = False
 freeze_feature_encoder = False
 freeze_encoder = False
 
-do_normalize_eval = False
 do_lower_case = False
-do_remove_punctuation = False
-normalizer = BasicTextNormalizer()
 
 
 #############################       MODEL LOADING       #####################################
@@ -268,8 +264,6 @@ def prepare_dataset(batch):
     transcription = batch["sentence"]
     if do_lower_case:
         transcription = transcription.lower()
-    if do_remove_punctuation:
-        transcription = normalizer(transcription).strip()
 
     # encode target text to label ids
     batch["labels"] = processor.tokenizer(transcription).input_ids
@@ -358,10 +352,6 @@ def compute_metrics(pred):
     pred_str = processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True)
     label_str = processor.tokenizer.batch_decode(label_ids, skip_special_tokens=True)
 
-    if do_normalize_eval:
-        pred_str = [normalizer(pred) for pred in pred_str]
-        label_str = [normalizer(label) for label in label_str]
-
     wer = 100 * metric.compute(predictions=pred_str, references=label_str)
     return {"wer": wer}
 
@@ -394,7 +384,6 @@ if args.train_strategy == "epoch":
         lr_scheduler_type="constant",
         # optim="apollo_adamw",
         # optim_target_modules=[r".*.attn.*", r".*.mlp.*"],
-        resume_from_checkpoint=args.resume_from_ckpt,
         dataloader_num_workers=16,
         max_grad_norm=1.0,
     )
@@ -425,7 +414,6 @@ elif args.train_strategy == "steps":
         greater_is_better=False,
         optim="schedule_free_adamw",
         lr_scheduler_type="constant",
-        resume_from_checkpoint=args.resume_from_ckpt,
         dataloader_num_workers=16,
     )
 
@@ -436,11 +424,11 @@ trainer = Seq2SeqTrainer(
     eval_dataset=raw_dataset["eval"],
     data_collator=data_collator,
     compute_metrics=compute_metrics,
-    tokenizer=processor.feature_extractor,
+    processing_class=processor.feature_extractor,
 )
 
 processor.save_pretrained(training_args.output_dir)
 
 print("TRAINING IN PROGRESS...")
-trainer.train()
+trainer.train(resume_from_checkpoint=args.resume_from_ckpt)
 print("DONE TRAINING")

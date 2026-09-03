@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+dist/
+outputs/
+predictions_dir/
+jax_predictions_dir/
+temp_dir/
+wandb/

@@ -5,9 +5,9 @@ from pathlib import Path
 import torch
 from datasets import Audio, load_dataset
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
-from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 import evaluate
+from whisper_finetune_formosan.text_normalizer import normalize_formosan_text as whisper_norm
 
 wer_metric = evaluate.load("wer")
 cer_metric = evaluate.load("cer")
@@ -51,11 +51,8 @@ def get_text_column_names(column_names):
         return "transcription"
 
 
-whisper_norm = BasicTextNormalizer()
-
-
 def normalise(batch):
-    batch["norm_text"] = get_text(batch).replace(", ", " ")
+    batch["norm_text"] = whisper_norm(get_text(batch))
     return batch
 
 
@@ -88,9 +85,6 @@ def main(args):
     )
 
     text_column_name = get_text_column_names(dataset.column_names)
-    dataset = dataset.map(
-        lambda x: {text_column_name: x[text_column_name].replace(" ,", ",")}, num_proc=8
-    )
     dataset = dataset.cast_column("audio", Audio(sampling_rate=16000))
     dataset = dataset.map(normalise, num_proc=2)
     # dataset = dataset.filter(
@@ -122,7 +116,7 @@ def main(args):
         transcriptions = processor.batch_decode(predicted_ids, skip_special_tokens=True)
         predictions.extend(transcriptions)
         norm_predictions.extend(
-            [transcription.replace(", ", " ") for transcription in transcriptions]
+            [whisper_norm(transcription) for transcription in transcriptions]
         )
         return {}
 

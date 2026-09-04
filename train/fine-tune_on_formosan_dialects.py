@@ -353,6 +353,12 @@ with PartialState(timeout=timedelta(hours=4)).main_process_first():
 @dataclass
 class DataCollatorSpeechSeq2SeqWithPadding:
     processor: Any
+    # feature_extractor always returns float32; the model's forward pass during training
+    # is protected by autocast (bf16=True below) so a dtype mismatch there is silently
+    # cast away, but Seq2SeqTrainer's eval calls model.generate() with no autocast at
+    # all, so a bf16-loaded model crashes on float32 input_features unless we cast
+    # explicitly here.
+    input_features_dtype: torch.dtype = torch.float32
 
     def __call__(
         self, features: List[Dict[str, Any]]
@@ -368,6 +374,7 @@ class DataCollatorSpeechSeq2SeqWithPadding:
         batch = self.processor.feature_extractor(
             arrays, sampling_rate=sampling_rate, return_tensors="pt"
         )
+        batch["input_features"] = batch["input_features"].to(self.input_features_dtype)
 
         # encode target text to label ids, with the dialect's own language token
         # standing in for the usual <|lang|> slot: <|startoftranscript|> <|lang_code|>
@@ -396,7 +403,9 @@ class DataCollatorSpeechSeq2SeqWithPadding:
         return batch
 
 
-data_collator = DataCollatorSpeechSeq2SeqWithPadding(processor=processor)
+data_collator = DataCollatorSpeechSeq2SeqWithPadding(
+    processor=processor, input_features_dtype=model.dtype
+)
 print("DATASET PREPARATION COMPLETED")
 
 

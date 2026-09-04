@@ -326,8 +326,9 @@ def is_in_length_range(audio, sentence):
     # and labels (lang_code token + transcribe + notimestamps + text) are computed per
     # batch in the data collator below instead of up front over the whole dataset here.
     input_length = len(audio["array"]) / audio["sampling_rate"]
-    # +3 accounts for the lang_code/transcribe/notimestamps tokens the collator prepends
-    label_length = len(processor.tokenizer.tokenize(sentence)) + 3
+    # +4 accounts for the lang_code/transcribe/notimestamps tokens the collator prepends
+    # plus the eos token it appends
+    label_length = len(processor.tokenizer.tokenize(sentence)) + 4
     return (
         min_input_length < input_length < max_input_length
         and 0 < label_length < max_label_length
@@ -401,8 +402,19 @@ class DataCollatorSpeechSeq2SeqWithPadding:
                 feature["sentence"], add_special_tokens=False
             ).input_ids
             lang_token_id = LANG_CODE_TO_TOKEN_ID[feature["lang_code"]]
+            # add_special_tokens=False above means text_ids has no eos of its own - without
+            # explicitly appending one here, the model is never taught where a transcript
+            # ends, and free-running generation at eval time never stops until it hits
+            # generation_max_length, producing degenerate repeated output and wildly
+            # inflated WER. tokenizer.pad() below still pads correctly afterwards since
+            # its attention_mask is built from each row's real (pre-pad) length, not from
+            # matching eos_token_id (which equals pad_token_id for Whisper's tokenizer).
             label_features.append(
-                {"input_ids": [lang_token_id, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID] + text_ids}
+                {
+                    "input_ids": [lang_token_id, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID]
+                    + text_ids
+                    + [self.processor.tokenizer.eos_token_id]
+                }
             )
 
         # pad the labels to max length

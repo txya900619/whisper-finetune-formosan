@@ -7,6 +7,13 @@ from typing import Any, Dict, List
 from datetime import timedelta
 
 from accelerate import PartialState
+
+# Interleaving training (small batches, long-lived) with eval generate() (larger
+# batches, growing KV-cache allocations of many different sizes) fragments the CUDA
+# caching allocator badly enough to OOM even when the raw byte total would fit -
+# expandable_segments lets the allocator grow/shrink one segment instead of hoarding
+# many differently-sized blocks. Must be set before the first CUDA context/allocation.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import torch
 
 # datasets.Dataset.map(num_proc>1) forks worker processes; if torch has already
@@ -359,6 +366,14 @@ class DataCollatorSpeechSeq2SeqWithPadding:
     # all, so a bf16-loaded model crashes on float32 input_features unless we cast
     # explicitly here.
     input_features_dtype: torch.dtype = torch.float32
+    # At eval time the trainer's generate() call has no way to know which dialect
+    # each row belongs to - left unforced it has to guess the <|lang_code|> token
+    # itself, and early in training it guesses badly, producing near-garbage
+    # transcripts and an inflated/meaningless WER. Precomputing each row's own
+    # 3-token prefix here lets DialectForcedSeq2SeqTrainer.prediction_step force it
+    # via decoder_input_ids, so eval WER reflects real transcription quality given
+    # the correct dialect, matching how evaluate_on_formosan_dialects.py does it.
+    is_eval: bool = False
 
     def __call__(
         self, features: List[Dict[str, Any]]
@@ -398,6 +413,19 @@ class DataCollatorSpeechSeq2SeqWithPadding:
             labels_batch.attention_mask.ne(1), -100
         )
 
+        if self.is_eval:
+            batch["forced_prefix_ids"] = torch.tensor(
+                [
+                    [
+                        LANG_CODE_TO_TOKEN_ID[feature["lang_code"]],
+                        TRANSCRIBE_TOKEN_ID,
+                        NOTIMESTAMPS_TOKEN_ID,
+                    ]
+                    for feature in features
+                ],
+                dtype=torch.long,
+            )
+
         batch["labels"] = labels
 
         return batch
@@ -405,6 +433,9 @@ class DataCollatorSpeechSeq2SeqWithPadding:
 
 data_collator = DataCollatorSpeechSeq2SeqWithPadding(
     processor=processor, input_features_dtype=model.dtype
+)
+eval_data_collator = DataCollatorSpeechSeq2SeqWithPadding(
+    processor=processor, input_features_dtype=model.dtype, is_eval=True
 )
 print("DATASET PREPARATION COMPLETED")
 
@@ -489,12 +520,91 @@ elif args.train_strategy == "steps":
         remove_unused_columns=False,
     )
 
-trainer = Seq2SeqTrainer(
+class DialectForcedSeq2SeqTrainer(Seq2SeqTrainer):
+    """Seq2SeqTrainer that forces each eval row's own dialect token as the
+    generation prefix (via eval_data_collator's forced_prefix_ids), instead of
+    letting generate() guess the dialect - see the comment on
+    DataCollatorSpeechSeq2SeqWithPadding.is_eval for why that guess is unreliable
+    early in training and inflates WER.
+    """
+
+    def __init__(self, *args, eval_data_collator=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.eval_data_collator = eval_data_collator
+
+    def get_eval_dataloader(self, eval_dataset=None):
+        if self.eval_data_collator is None:
+            return super().get_eval_dataloader(eval_dataset)
+        original_collator = self.data_collator
+        self.data_collator = self.eval_data_collator
+        try:
+            return super().get_eval_dataloader(eval_dataset)
+        finally:
+            self.data_collator = original_collator
+
+    def evaluate(self, *args, **kwargs):
+        metrics = super().evaluate(*args, **kwargs)
+        # Eval's generate() allocates large, varying-size KV-cache blocks that
+        # fragment the caching allocator relative to training's small, steady
+        # allocations - freeing the cache back after eval avoids that fragmentation
+        # snowballing into an OOM a few training steps later.
+        torch.cuda.empty_cache()
+        return metrics
+
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None, **gen_kwargs):
+        if not self.args.predict_with_generate or prediction_loss_only:
+            return super().prediction_step(
+                model, inputs, prediction_loss_only, ignore_keys=ignore_keys
+            )
+
+        has_labels = "labels" in inputs
+        inputs = self._prepare_inputs(inputs)
+        forced_prefix_ids = inputs.pop("forced_prefix_ids")
+
+        if len(gen_kwargs) == 0 and hasattr(self, "_gen_kwargs"):
+            gen_kwargs = self._gen_kwargs.copy()
+        if gen_kwargs.get("num_beams") is None:
+            gen_kwargs.pop("num_beams", None)
+        if gen_kwargs.get("max_length") is None:
+            gen_kwargs.pop("max_length", None)
+
+        generation_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+        generated_tokens = self.model.generate(
+            **generation_inputs, decoder_input_ids=forced_prefix_ids, **gen_kwargs
+        )
+
+        gen_config = self.model.generation_config
+        if generated_tokens.shape[-1] < gen_config.max_length:
+            generated_tokens = self._pad_tensors_to_max_len(generated_tokens, gen_config.max_length)
+
+        with torch.no_grad():
+            if has_labels:
+                with self.compute_loss_context_manager():
+                    # `inputs` no longer has forced_prefix_ids at this point, so this
+                    # takes the normal shift-labels-right teacher-forcing path, giving
+                    # a loss directly comparable to training loss.
+                    outputs = model(**inputs)
+                loss = (outputs["loss"] if isinstance(outputs, dict) else outputs[0]).detach().mean()
+            else:
+                loss = None
+
+        if self.args.prediction_loss_only:
+            return loss, None, None
+
+        labels = inputs["labels"] if has_labels else None
+        if has_labels and labels.shape[-1] < gen_config.max_length:
+            labels = self._pad_tensors_to_max_len(labels, gen_config.max_length)
+
+        return loss, generated_tokens, labels
+
+
+trainer = DialectForcedSeq2SeqTrainer(
     args=training_args,
     model=model,
     train_dataset=raw_dataset["train"],
     eval_dataset=raw_dataset["eval"],
     data_collator=data_collator,
+    eval_data_collator=eval_data_collator,
     compute_metrics=compute_metrics,
     processing_class=processor.feature_extractor,
 )

@@ -243,9 +243,10 @@ if gradient_checkpointing:
 # constant. (The data collator has an "if labels start with bos_token_id, strip it" guard
 # for exactly this situation, but Whisper's tokenizer.bos_token_id is <|endoftext|>, not
 # <|startoftranscript|>, so that guard never actually fires - simplest to just not add it.)
-_, PLACEHOLDER_LANG_TOKEN_ID, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID = (
+DECODER_START_TOKEN_ID, PLACEHOLDER_LANG_TOKEN_ID, TRANSCRIBE_TOKEN_ID, NOTIMESTAMPS_TOKEN_ID = (
     processor.tokenizer.prefix_tokens
 )
+assert DECODER_START_TOKEN_ID == model.config.decoder_start_token_id
 placeholder_lang_embedding = (
     model.get_input_embeddings().weight.data[PLACEHOLDER_LANG_TOKEN_ID].clone()
 )
@@ -426,9 +427,17 @@ class DataCollatorSpeechSeq2SeqWithPadding:
         )
 
         if self.is_eval:
+            # Passing decoder_input_ids to generate() is taken completely verbatim for
+            # Whisper (see transformers/models/whisper/generation_whisper.py's
+            # _prepare_decoder_input_ids: "if decoder_input_ids in kwargs: return it
+            # as-is") - unlike the base GenerationMixin, it does NOT auto-prepend
+            # decoder_start_token_id. Training's decoder_input_ids (built by
+            # shift_tokens_right from labels) always starts with it, so omitting it here
+            # would feed the model a sequence it never saw starting this way in training.
             batch["forced_prefix_ids"] = torch.tensor(
                 [
                     [
+                        DECODER_START_TOKEN_ID,
                         LANG_CODE_TO_TOKEN_ID[feature["lang_code"]],
                         TRANSCRIBE_TOKEN_ID,
                         NOTIMESTAMPS_TOKEN_ID,

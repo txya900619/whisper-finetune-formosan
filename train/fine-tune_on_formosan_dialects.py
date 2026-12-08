@@ -129,6 +129,15 @@ parser.add_argument(
     help="Number of steps to train for.",
 )
 parser.add_argument(
+    "--logging_steps",
+    type=int,
+    required=False,
+    default=500,
+    help="How often (in steps) to log training loss - lower this for short probe runs "
+    "(e.g. an LR sweep with --train_strategy steps --num_steps a few hundred) where "
+    "the default wouldn't log anything before the run ends.",
+)
+parser.add_argument(
     "--resume_from_ckpt",
     type=str,
     required=False,
@@ -497,7 +506,7 @@ if args.train_strategy == "epoch":
         per_device_eval_batch_size=args.eval_batchsize,
         predict_with_generate=True,
         generation_max_length=225,
-        logging_steps=500,
+        logging_steps=args.logging_steps,
         report_to=["wandb"],
         load_best_model_at_end=True,
         metric_for_best_model="wer",
@@ -530,7 +539,7 @@ elif args.train_strategy == "steps":
         per_device_eval_batch_size=args.eval_batchsize,
         predict_with_generate=True,
         generation_max_length=225,
-        logging_steps=500,
+        logging_steps=args.logging_steps,
         report_to=["wandb"],
         load_best_model_at_end=True,
         metric_for_best_model="wer",

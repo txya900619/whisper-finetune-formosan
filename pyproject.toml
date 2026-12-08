@@ -21,6 +21,7 @@ dependencies = [
     "tqdm",
     "wandb",
     "huggingface_hub[hf_xet]",
+    "typeguard>=4.6.0",
 ]
 
 # whisper-jax (jax_evaluate_on_hf_dataset.py / jax_evaluate_on_custom_dataset.py) needs
